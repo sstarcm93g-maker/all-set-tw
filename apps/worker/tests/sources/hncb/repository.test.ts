@@ -75,7 +75,7 @@ describe("華南信用卡歸戶收斂", () => {
              '華南銀行', '華南信用卡', 'credit', 'TWD', ?, ?)`,
         )
         .bind(now, now),
-      // 舊網銀 v2（銀行列號 2）與 App API v3（帳單期別段、序號 0）同一筆消費。
+      // 舊網銀 v2（銀行列號 2）與 App API v4（穩定雜湊＋帳單期別段、序號 0）同一筆消費。
       db
         .prepare(
           `INSERT INTO bank_transactions
@@ -92,7 +92,7 @@ describe("華南信用卡歸戶收斂", () => {
             (id, connector_id, account_id, source_id, authorized_at, amount,
              currency, description, card_last4, created_at, updated_at, status)
            VALUES ('tx-current', 'hncb', 'hncb:credit:hncb:main',
-             'hncb:card:tx:v3:4242:2026-09-08:1500:bill:2026-09:0', '2026-09-08', -1500,
+             'hncb:card:tx:v4:4242:2026-09-08:1500:0123456789abcdef:bill:2026-09:0', '2026-09-08', -1500,
              'TWD', '商店甲', '4242', ?, ?, 'posted')`,
         )
         .bind(now, now),
@@ -117,7 +117,7 @@ describe("華南信用卡歸戶收斂", () => {
       ),
     ]);
 
-    const context = { fetchedBillPeriods: ["2026-09"] };
+    const context = { completeBillPeriods: ["2026-09"] };
     await db.batch(reconcileHncbCreditAccountStatements(db, context));
     // 冪等：再跑一次不應出錯或重建舊帳戶。
     await db.batch(reconcileHncbCreditAccountStatements(db, context));
@@ -279,7 +279,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await insertTx(
       "life-current-unbilled",
-      "hncb:card:tx:v3:4242:2026-08-05:500:unbilled:0",
+      "hncb:card:tx:v4:4242:2026-08-05:500:0123456789abcdef:unbilled:0",
       "2026-08-05",
       -500,
       "商店甲",
@@ -287,7 +287,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await db.batch(
       reconcileHncbCreditAccountStatements(db, {
-        fetchedBillPeriods: [],
+        completeBillPeriods: [],
         unbilledComplete: true,
       }),
     );
@@ -308,7 +308,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await insertTx(
       "period-current",
-      "hncb:card:tx:v3:4242:2026-07-06:600:bill:2026-07:0",
+      "hncb:card:tx:v4:4242:2026-07-06:600:0123456789abcdef:bill:2026-07:0",
       "2026-07-06",
       -600,
       "商店乙",
@@ -316,7 +316,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     // 本次只取得其他期別（或帳單查詢失敗）：缺乏依據，兩筆保留。
     await db.batch(
       reconcileHncbCreditAccountStatements(db, {
-        fetchedBillPeriods: ["2026-08"],
+        completeBillPeriods: ["2026-08"],
         unbilledComplete: true,
       }),
     );
@@ -326,7 +326,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     ]);
     await db.batch(
       reconcileHncbCreditAccountStatements(db, {
-        fetchedBillPeriods: ["2026-07"],
+        completeBillPeriods: ["2026-07"],
       }),
     );
     expect(await txIds("2026-07-06")).toEqual(["period-current"]);
@@ -359,21 +359,21 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await insertTx(
       "multi-current-0",
-      "hncb:card:tx:v3:4242:2026-06-07:700:bill:2026-06:0",
+      "hncb:card:tx:v4:4242:2026-06-07:700:0123456789abcdef:bill:2026-06:0",
       "2026-06-07",
       -700,
       "商店丙",
     );
     await insertTx(
       "multi-current-1",
-      "hncb:card:tx:v3:4242:2026-06-07:700:bill:2026-06:1",
+      "hncb:card:tx:v4:4242:2026-06-07:700:0123456789abcdef:bill:2026-06:1",
       "2026-06-07",
       -700,
       "商店丙",
     );
     await db.batch(
       reconcileHncbCreditAccountStatements(db, {
-        fetchedBillPeriods: ["2026-06"],
+        completeBillPeriods: ["2026-06"],
       }),
     );
     expect(await txIds("2026-06-07")).toEqual([
@@ -402,7 +402,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await insertTx(
       "space-current",
-      "hncb:card:tx:v3:4242:2026-05-08:800:bill:2026-05:0",
+      "hncb:card:tx:v4:4242:2026-05-08:800:0123456789abcdef:bill:2026-05:0",
       "2026-05-08",
       -800,
       "商店　  丁",
@@ -417,21 +417,21 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await insertTx(
       "count-current-0",
-      "hncb:card:tx:v3:4242:2026-04-09:900:bill:2026-04:0",
+      "hncb:card:tx:v4:4242:2026-04-09:900:0123456789abcdef:bill:2026-04:0",
       "2026-04-09",
       -900,
       "商店戊",
     );
     await insertTx(
       "count-current-1",
-      "hncb:card:tx:v3:4242:2026-04-09:900:bill:2026-04:1",
+      "hncb:card:tx:v4:4242:2026-04-09:900:0123456789abcdef:bill:2026-04:1",
       "2026-04-09",
       -900,
       "商店戊",
     );
     await db.batch(
       reconcileHncbCreditAccountStatements(db, {
-        fetchedBillPeriods: ["2026-05", "2026-04"],
+        completeBillPeriods: ["2026-05", "2026-04"],
       }),
     );
     expect(await txIds("2026-05-08")).toEqual(["space-current"]);
@@ -453,7 +453,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await insertTx(
       "unbilled-current",
-      "hncb:card:tx:v3:4242:2026-03-10:1000:unbilled:0",
+      "hncb:card:tx:v4:4242:2026-03-10:1000:0123456789abcdef:unbilled:0",
       "2026-03-10",
       -1000,
       "商店己",
@@ -461,7 +461,7 @@ describe("華南舊版交易合併生命週期保護", () => {
     );
     await db.batch(
       reconcileHncbCreditAccountStatements(db, {
-        fetchedBillPeriods: ["2026-03"],
+        completeBillPeriods: ["2026-03"],
         unbilledComplete: false,
       }),
     );
@@ -473,5 +473,67 @@ describe("華南舊版交易合併生命週期保護", () => {
       reconcileHncbCreditAccountStatements(db, { unbilledComplete: true }),
     );
     expect(await txIds("2026-03-10")).toEqual(["unbilled-current"]);
+  });
+  it("兩端皆連結不同發票時排除合併，保留雙方交易與連結", async () => {
+    await insertTx(
+      "invoice-legacy",
+      "hncb:card:tx:v3:4242:2026-02-11:1100:bill:2026-02:0",
+      "2026-02-11",
+      -1100,
+      "商店庚",
+    );
+    await insertTx(
+      "invoice-current",
+      "hncb:card:tx:v4:4242:2026-02-11:1100:0123456789abcdef:bill:2026-02:0",
+      "2026-02-11",
+      -1100,
+      "商店庚",
+    );
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO invoices (id, connector_id, source_id, invoice_date,
+             amount, created_at, updated_at)
+           VALUES ('inv-old', 'einvoice', 'inv-old', '2026-02-11', 1100, ?, ?),
+                  ('inv-new', 'einvoice', 'inv-new', '2026-02-11', 1100, ?, ?)`,
+        )
+        .bind(now, now, now, now),
+      db
+        .prepare(
+          `INSERT INTO invoice_transaction_preferences
+             (invoice_id, transaction_id, decision, created_at, updated_at)
+           VALUES ('inv-old', 'invoice-legacy', 'linked', ?, ?),
+                  ('inv-new', 'invoice-current', 'linked', ?, ?)`,
+        )
+        .bind(now, now, now, now),
+    ]);
+    await db.batch(
+      reconcileHncbCreditAccountStatements(db, {
+        completeBillPeriods: ["2026-02"],
+      }),
+    );
+    expect(await txIds("2026-02-11")).toEqual([
+      "invoice-current",
+      "invoice-legacy",
+    ]);
+    const prefs = await db
+      .prepare(
+        `SELECT invoice_id, transaction_id, decision
+         FROM invoice_transaction_preferences
+         WHERE invoice_id IN ('inv-old', 'inv-new') ORDER BY invoice_id`,
+      )
+      .all();
+    expect(prefs.results).toEqual([
+      {
+        invoice_id: "inv-new",
+        transaction_id: "invoice-current",
+        decision: "linked",
+      },
+      {
+        invoice_id: "inv-old",
+        transaction_id: "invoice-legacy",
+        decision: "linked",
+      },
+    ]);
   });
 });

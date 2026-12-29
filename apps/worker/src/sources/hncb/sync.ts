@@ -274,7 +274,7 @@ export async function syncHncb(
     connectorId,
     records,
     {
-      // 同時涵蓋 v2 與 v3，防降級與跨 ID 合併才對新舊交易都有效。
+      // 同時涵蓋 v2、v3 與 v4，防降級與跨 ID 合併才對新舊交易都有效。
       sourcePattern: HNCB_CARD_TX_SOURCE_PATTERN,
       cardId: (row) => hncbCardLast4FromSourceId(row.source_id),
       // 未出帳頁抓取或解析未確認完整時，僅寫入帳單、不做跨 ID 合併，避免誤刪既有未出帳列。
@@ -289,9 +289,10 @@ export async function syncHncb(
     afterPromoteStatements: [
       ...prepared.afterPromoteStatements,
       ...reconcileHncbCreditAccountStatements(env.DB, {
-        // 舊版交易只合併進本次確實取得的清單：帳單須為本次取得的期別，
-        // 未出帳須確認完整；缺乏依據時保留原交易不強制合併。
-        fetchedBillPeriods: creditCardBills.map((bill) => bill.billingPeriod),
+        // 舊版交易只合併進本次完整取得的清單：帳單期別須明細完整
+        // （截斷版帳單不授權合併），未出帳須確認完整；缺乏依據時
+        // 保留原交易不強制合併。
+        completeBillPeriods: result.completeBillPeriods,
         unbilledComplete: result.cardUnbilledComplete === true,
       }),
       ...reconcileHncbSingleCardSummaryAccountStatements(env.DB),

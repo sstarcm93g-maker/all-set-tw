@@ -43,16 +43,24 @@ const HNCB_DUPLICATE_TRANSACTIONS_CTE = `WITH duplicates AS (
     AND a.source_id LIKE 'credit:hncb:%'
 ),
 merges AS (
-  SELECT old_id, new_id FROM duplicates WHERE new_id IS NOT NULL AND old_id <> new_id
+  SELECT old_id, new_id FROM duplicates
+  WHERE new_id IS NOT NULL AND old_id <> new_id
+    AND NOT (
+      EXISTS (SELECT 1 FROM invoice_transaction_preferences
+        WHERE transaction_id = duplicates.old_id AND decision = 'linked')
+      AND EXISTS (SELECT 1 FROM invoice_transaction_preferences
+        WHERE transaction_id = duplicates.new_id AND decision = 'linked')
+    )
 )`;
 
 /**
- * 舊版交易合併的本次同步證據：只有本次確實取得的清單才能作為合併
- * 依據。帳單期別為本次取得的帳單；未出帳須確認完整。未提供證據時
- * 不合併任何舊版交易（保留原交易，下次取得清單時再合併）。
+ * 舊版交易合併的本次同步證據：只有本次確實取得且完整的清單才能
+ * 作為合併依據。帳單期別須明細完整（截斷版帳單可寫入，但補查成功
+ * 前不授權合併）；未出帳須確認完整。未提供證據時不合併任何舊版
+ * 交易（保留原交易，下次取得完整清單時再合併）。
  */
 export type HncbLegacyMergeContext = {
-  fetchedBillPeriods?: readonly string[];
+  completeBillPeriods?: readonly string[];
   unbilledComplete?: boolean;
 };
 
@@ -70,13 +78,16 @@ function normalizedDescriptionSql(column: string): string {
 }
 
 /**
- * 舊版交易（網銀 v2 銀行列號、或未帶生命週期段的早期 v3）與新版 v3
- * （unbilled／bill:<期別> 段）序號不相容，同一筆消費會共存重複計入。
+ * 舊版交易（網銀 v2 銀行列號、早期 v3 無穩定雜湊）與新版 v4
+ * （穩定雜湊＋unbilled／bill:<期別> 段）序號不相容，同一筆消費會
+ * 共存重複計入。兩端皆已連結不同發票時排除配對，保留雙方人工連結，
+ * 不靜默清除舊連結（代價是暫時重複計入，待使用者處理）。
  * 合併必須同時滿足，避免把同日同額的另一筆消費誤刪：
  * - 同生命週期狀態：舊已出帳不合併進仍在未出帳清單的新交易，反之亦然；
  *   結帳轉換由 card-unbilled-write 的 mergeAcrossIds 處理，不在此跨狀態配對。
- * - 本次同步確實取得對應清單：新已出帳的期別須在本次取得的帳單內，
- *   新未出帳須在未出帳清單確認完整時；帳單查詢失敗回空清單時不合併。
+ * - 本次同步確實取得完整對應清單：新已出帳的期別須在本次完整取得
+ *   的帳單內（截斷版不算），新未出帳須在未出帳清單確認完整時；
+ *   帳單查詢失敗回空清單時不合併。
  * - 卡號末四碼可確認且相同、消費日、入帳日、簽名金額、幣別相同，
  *   描述正規化（連續空白含全形縮一格）後相同。
  * - 群組兩側筆數完全相等才配對；筆數不等整組保留。配對依序號數值
@@ -89,7 +100,7 @@ function hncbLegacyTransactionMergesCte(
 ): string {
   const periods = [
     ...new Set(
-      (context.fetchedBillPeriods ?? []).filter((period) =>
+      (context.completeBillPeriods ?? []).filter((period) =>
         /^\d{4}-\d{2}$/.test(period),
       ),
     ),
@@ -135,11 +146,7 @@ function hncbLegacyTransactionMergesCte(
     AND t.card_last4 GLOB '[0-9][0-9][0-9][0-9]'
     AND (
       t.source_id LIKE 'hncb:card:tx:v2:%'
-      OR (
-        t.source_id LIKE 'hncb:card:tx:v3:%'
-        AND t.source_id NOT LIKE '%:unbilled:%'
-        AND t.source_id NOT LIKE '%:bill:%'
-      )
+      OR t.source_id LIKE 'hncb:card:tx:v3:%'
     )
 ),
 legacy AS (
@@ -157,7 +164,7 @@ current_raw AS (
   FROM bank_transactions t
   WHERE t.connector_id = 'hncb'
     AND t.card_last4 GLOB '[0-9][0-9][0-9][0-9]'
-    AND t.source_id LIKE 'hncb:card:tx:v3:%'
+    AND t.source_id LIKE 'hncb:card:tx:v4:%'
     AND (
       t.source_id LIKE '%:unbilled:%'
       OR t.source_id LIKE '%:bill:%'
@@ -183,6 +190,12 @@ merges AS (
     AND c.rn = l.rn
     AND c.cnt = l.cnt
     AND c.eligible = 1
+    AND NOT (
+      EXISTS (SELECT 1 FROM invoice_transaction_preferences
+        WHERE transaction_id = l.id AND decision = 'linked')
+      AND EXISTS (SELECT 1 FROM invoice_transaction_preferences
+        WHERE transaction_id = c.id AND decision = 'linked')
+    )
 )`;
 }
 

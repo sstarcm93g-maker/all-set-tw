@@ -321,11 +321,15 @@ describe("華南 App API 信用卡解析", () => {
       now,
     );
 
-    expect(data.bankTransactions.map((tx) => tx.sourceId)).toEqual([
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-10:0",
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-10:1",
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-10:0:credit",
-    ]);
+    const ids = data.bankTransactions.map((tx) => tx.sourceId);
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(3);
+    for (const id of ids) {
+      expect(id).toMatch(
+        /^hncb:card:tx:v4:4242:2026-10-05:500:[0-9a-f]{16}:bill:2026-10:0(:credit)?$/,
+      );
+    }
+    expect(ids[2]).toMatch(/:credit$/);
   });
 
   it("消費與退款分屬帳單／未出帳清單時 ID 仍區分，不互相覆蓋", () => {
@@ -351,10 +355,17 @@ describe("華南 App API 信用卡解析", () => {
       },
       now,
     );
-    expect(data.bankTransactions.map((tx) => tx.sourceId).sort()).toEqual([
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-10:0",
-      "hncb:card:tx:v3:4242:2026-10-05:500:unbilled:0:credit",
-    ]);
+    const ids = data.bankTransactions.map((tx) => tx.sourceId);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /^hncb:card:tx:v4:4242:2026-10-05:500:[0-9a-f]{16}:bill:2026-10:0$/,
+        ),
+        expect.stringMatching(
+          /^hncb:card:tx:v4:4242:2026-10-05:500:[0-9a-f]{16}:unbilled:0:credit$/,
+        ),
+      ]),
+    );
     expect(data.bankTransactions).toHaveLength(2);
   });
 
@@ -382,10 +393,14 @@ describe("華南 App API 信用卡解析", () => {
       now,
     );
     expect(data.bankTransactions).toHaveLength(2);
-    expect(data.bankTransactions.map((tx) => tx.sourceId).sort()).toEqual([
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-10:0",
-      "hncb:card:tx:v3:4242:2026-10-05:500:unbilled:0",
-    ]);
+    const ids = data.bankTransactions.map((tx) => tx.sourceId);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/:bill:2026-10:0$/),
+        expect.stringMatching(/:unbilled:0$/),
+      ]),
+    );
+    expect(ids[0]).not.toBe(ids[1]);
     expect(data.bankTransactions.reduce((sum, tx) => sum + tx.amount, 0)).toBe(
       -1000,
     );
@@ -420,10 +435,84 @@ describe("華南 App API 信用卡解析", () => {
       now,
     );
     expect(data.bankTransactions).toHaveLength(2);
-    expect(data.bankTransactions.map((tx) => tx.sourceId).sort()).toEqual([
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-10:0",
-      "hncb:card:tx:v3:4242:2026-10-05:500:bill:2026-11:0",
+    const ids = data.bankTransactions.map((tx) => tx.sourceId);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/:bill:2026-10:0$/),
+        expect.stringMatching(/:bill:2026-11:0$/),
+      ]),
+    );
+  });
+
+  it("同日同額不同商店晚到未出帳不重用已結帳交易的 ID", () => {
+    const detail = (memo: string) => ({
+      txDateMM: "10",
+      txDateDD: "05",
+      txMemo: memo,
+      txAmount: "500",
+      cardNoMask: "****4242",
+    });
+    const first = parseHncbApiData(
+      { cardHome, unbilled: { details: [detail("商店甲")] } },
+      now,
+    );
+    const later = parseHncbApiData(
+      { cardHome, unbilled: { details: [detail("商店乙")] } },
+      now,
+    );
+    // 甲結帳離開未出帳後乙才出現：兩者序號同為 0，但穩定雜湊不同，
+    // 乙不會被當成甲的重送略過。
+    expect(first.bankTransactions[0]?.sourceId).toMatch(/:unbilled:0$/);
+    expect(later.bankTransactions[0]?.sourceId).toMatch(/:unbilled:0$/);
+    expect(later.bankTransactions[0]?.sourceId).not.toBe(
+      first.bankTransactions[0]?.sourceId,
+    );
+    // 欄位完全相同的兩筆仍以序號區分。
+    const identical = parseHncbApiData(
+      {
+        cardHome,
+        unbilled: { details: [detail("商店甲"), detail("商店甲")] },
+      },
+      now,
+    );
+    expect(identical.bankTransactions.map((tx) => tx.sourceId).sort()).toEqual([
+      expect.stringMatching(/:unbilled:0$/),
+      expect.stringMatching(/:unbilled:1$/),
     ]);
+  });
+
+  it("截斷版帳單期別不列入完整期別，完整期別才列入", () => {
+    const detail = {
+      txDateMM: "10",
+      txDateDD: "05",
+      txMemo: "商店甲",
+      txAmount: "500",
+      cardNoMask: "****4242",
+    };
+    const data = parseHncbApiData(
+      {
+        cardHome,
+        bills: [
+          {
+            billYear: 2026,
+            billMonth: 10,
+            paymentAmount: "500",
+            moreDataFlag: true,
+            details: [detail],
+          },
+          {
+            billYear: 2026,
+            billMonth: 9,
+            paymentAmount: "500",
+            details: [detail],
+          },
+        ],
+      },
+      now,
+    );
+    // 截斷期別交易照常寫入，但不授權舊交易合併。
+    expect(data.bankTransactions).toHaveLength(2);
+    expect(data.completeBillPeriods).toEqual(["2026-09"]);
   });
 
   it("商店名稱連續空白（含全形）縮成一格，比照舊 HTML parser", () => {
@@ -477,7 +566,9 @@ describe("華南 App API 信用卡解析", () => {
     expect(data.bankTransactions[0]).toMatchObject({
       authorizedAt: "2026-12-20",
       postedDate: "2026-12-22",
-      sourceId: "hncb:card:tx:v3:4242:2026-12-20:800:bill:2027-01:0",
+      sourceId: expect.stringMatching(
+        /^hncb:card:tx:v4:4242:2026-12-20:800:[0-9a-f]{16}:bill:2027-01:0$/,
+      ),
     });
     expect(data.creditCardBills[0]).toMatchObject({
       statementClosingDate: "2027-01-05",

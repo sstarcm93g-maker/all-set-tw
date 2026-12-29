@@ -52,16 +52,17 @@ export type HncbConfig = z.infer<typeof hncbConfigSchema>;
 export const HNCB_CREDIT_ACCOUNT_ID = "credit:hncb:main";
 
 /**
- * 華南信用卡交易 source_id 查詢範圍：同時涵蓋舊網銀 v2 與 App API v3，
- * 未出帳防降級與跨 ID 合併才不會漏掉任一版本。卡號末四碼固定在版本段後，
- * v3 的生命週期段（unbilled／bill:<期別>）在其後，不影響擷取。
+ * 華南信用卡交易 source_id 查詢範圍：同時涵蓋舊網銀 v2、早期 App API
+ * v3 與現行 v4，未出帳防降級與跨 ID 合併才不會漏掉任一版本。卡號
+ * 末四碼固定在版本段後，生命週期段（unbilled／bill:<期別>）在其後，
+ * 不影響擷取。
  */
 export const HNCB_CARD_TX_SOURCE_PATTERN = "hncb:card:tx:%";
 
 export function hncbCardLast4FromSourceId(
   sourceId: string,
 ): string | undefined {
-  return sourceId.match(/^hncb:card:tx:v[23]:(\d{4}):/)?.[1];
+  return sourceId.match(/^hncb:card:tx:v[234]:(\d{4}):/)?.[1];
 }
 
 export function parseHncbConfig(config: unknown): HncbConfig {
@@ -80,6 +81,8 @@ export type HncbData = {
   bankTransactions: Array<Omit<BankTransaction, "id" | "connectorId">>;
   creditCardBills: Array<Omit<CreditCardBill, "id" | "connectorId">>;
   cardUnbilledComplete: boolean;
+  /** 本次取得且明細完整（未截斷）的帳單期別；截斷期別不得授權舊交易合併。 */
+  completeBillPeriods: string[];
 };
 
 export function parseHncbData(
@@ -119,6 +122,7 @@ export function parseHncbData(
           transactions: [],
           bills: [],
           cardUnbilledComplete: false,
+          completeBillPeriods: [],
         };
   bankAccounts.push(...cardData.accounts);
   bankBalanceSnapshots.push(...cardData.snapshots);
@@ -131,6 +135,7 @@ export function parseHncbData(
     bankTransactions,
     creditCardBills,
     cardUnbilledComplete: cardData.cardUnbilledComplete,
+    completeBillPeriods: cardData.completeBillPeriods,
   };
 }
 
@@ -204,6 +209,7 @@ export function parseHncbApiData(
     bankTransactions: dedupeTransactions(bankTransactions),
     creditCardBills: dedupeBySourceId(creditCardBills),
     cardUnbilledComplete: card.cardUnbilledComplete,
+    completeBillPeriods: card.completeBillPeriods,
   };
 }
 
@@ -318,6 +324,8 @@ type ParsedApiBill = {
   totalAmount?: number;
   noBill: boolean;
   hasDetails: boolean;
+  /** 明細存在且未被 moreDataFlag／limitFlag 截斷。 */
+  detailsComplete: boolean;
   transactions: ApiTransaction[];
 };
 
@@ -403,7 +411,16 @@ function parseApiCreditCards(
     limitedBills.length > 0 ||
     Boolean(unbilled && (unbilled.hasDetails || unbilled.noBill));
   if (!hasCard) {
-    return { accounts, snapshots, transactions, bills, cardUnbilledComplete };
+    return {
+      accounts,
+      snapshots,
+      transactions,
+      bills,
+      cardUnbilledComplete,
+      completeBillPeriods: limitedBills
+        .filter((bill) => bill.period && bill.detailsComplete)
+        .map((bill) => bill.period),
+    };
   }
 
   const mainAccountId = HNCB_CREDIT_ACCOUNT_ID;
@@ -517,7 +534,16 @@ function parseApiCreditCards(
     });
   }
 
-  return { accounts, snapshots, transactions, bills, cardUnbilledComplete };
+  return {
+    accounts,
+    snapshots,
+    transactions,
+    bills,
+    cardUnbilledComplete,
+    completeBillPeriods: limitedBills
+      .filter((bill) => bill.period && bill.detailsComplete)
+      .map((bill) => bill.period),
+  };
 }
 
 function dedupeByPeriod(bills: ParsedApiBill[]): ParsedApiBill[] {
@@ -559,6 +585,10 @@ function parseApiBillRecord(
     totalAmount: parseApiAmount(record.totalAmount),
     noBill: apiBool(record.noBill),
     hasDetails: details !== undefined,
+    detailsComplete:
+      details !== undefined &&
+      !apiBool(record.moreDataFlag) &&
+      !apiBool(record.limitFlag),
     transactions: details
       ? parseApiCardDetails(
           details,
@@ -585,13 +615,14 @@ function parseApiCardDetails(
       .map((detail) => extractApiCardLast4(detail.cardNoMask ?? detail.cardNo))
       .find((last4): last4 is string => Boolean(last4)) ?? fallbackLast4;
   const transactions: ApiTransaction[] = [];
-  // sourceId 含生命週期段（unbilled／bill:<期別>）：同卡同日同額的兩筆
-  // 消費分屬未出帳與帳單、或兩期帳單時不會撞號被 dedupe 刪掉一筆。
-  // 序號在同一份清單的同卡同日同額同方向群組內從 0 遞增；退款固定加
-  // :credit 區分方向。同一筆消費結帳後 ID 由 unbilled 段換成 bill 段，
-  // 靠 card-unbilled-write 的 mergeAcrossIds 合併（只合併已離開本次
-  // 未出帳清單的舊列進本次取得的帳單列）。v3 與舊網銀 v2（銀行列號）
-  // 序號不相容，舊交易由 repository 在同生命週期狀態下配對合併。
+  // sourceId v4 含穩定識別雜湊與生命週期段（unbilled／bill:<期別>）：
+  // 雜湊取不隨清單組成改變的明細欄位（正規化描述、外幣幣別／金額、
+  // 國家、分期旗標），同卡同日同額但描述不同的兩筆消費不會因一筆
+  // 結帳離開未出帳清單、另一筆晚到而重用同一未出帳 ID 被當重送略過。
+  // 序號只在上述欄位完全相同的群組內從 0 遞增；退款固定加 :credit
+  // 區分方向。同一筆消費結帳後 ID 由 unbilled 段換成 bill 段，靠
+  // card-unbilled-write 的 mergeAcrossIds 合併。舊版 v2（銀行列號）與
+  // v3（無雜湊）序號不相容，舊交易由 repository 配對合併。
   const occurrences = new Map<string, number>();
 
   for (const detail of details) {
@@ -604,7 +635,19 @@ function parseApiCardDetails(
       firstKnownLast4;
     // 銀行正數為消費（存為負數），負數為繳款／退款（存為正數）。
     const amount = -bankAmount;
-    const base = `hncb:card:tx:v3:${cardLast4}:${authorizedAt}:${Math.abs(amount)}:${lifecycle}`;
+    const description = normalizeApiDescription(
+      maskApiText(apiText(detail.txMemo ?? detail.description ?? detail.memo)),
+    );
+    const identityHash = stableApiHash(
+      JSON.stringify([
+        description,
+        normalizeApiCurrency(detail.fxCurrencyId) ?? "",
+        parseApiAmount(detail.fxAmount) ?? "",
+        apiText(detail.country),
+        apiBool(detail.installmentFlag) ? 1 : 0,
+      ]),
+    );
+    const base = `hncb:card:tx:v4:${cardLast4}:${authorizedAt}:${Math.abs(amount)}:${identityHash}:${lifecycle}`;
     const bucket = `${base}|${amount > 0 ? "credit" : "spend"}`;
     const sequence = occurrences.get(bucket) ?? 0;
     occurrences.set(bucket, sequence + 1);
@@ -616,11 +659,7 @@ function parseApiCardDetails(
       sourceId: `${base}:${sequence}${amount > 0 ? ":credit" : ""}`,
       authorizedAt,
       postedDate,
-      description: normalizeApiDescription(
-        maskApiText(
-          apiText(detail.txMemo ?? detail.description ?? detail.memo),
-        ),
-      ),
+      description,
       amount,
       currency: "TWD",
       status: "posted",
@@ -1248,6 +1287,8 @@ function parseCreditCards(
     transactions: dedupeTransactions(transactions),
     bills,
     cardUnbilledComplete,
+    // HTML 版無明細完整性證據，不授權舊交易合併。
+    completeBillPeriods: [],
   };
 }
 
